@@ -1,12 +1,13 @@
 {
   "manifest_version": 2,
   "name": "StreakWatch Browser Bridge",
-  "version": "1.0.4",
+  "version": "1.0.6",
   "description": "Connects Firefox with the StreakWatch desktop app to manage StreakWatch-controlled Twitch tabs.",
   "permissions": [
     "tabs",
     "nativeMessaging",
-    "*://*.twitch.tv/*"
+    "*://*.twitch.tv/*",
+    "sessions"
   ],
   "background": {
     "scripts": [

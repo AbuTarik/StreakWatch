@@ -1,3 +1,4 @@
 @echo off
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0BUILD-RELEASE.ps1"
-pause
+cd /d "%~dp0src\StreakWatch"
+call make-release.bat
+exit /b %errorlevel%

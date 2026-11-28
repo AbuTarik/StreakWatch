@@ -13,10 +13,11 @@ $failed = $false
 foreach ($line in Get-Content $sumFile) {
     if ([string]::IsNullOrWhiteSpace($line)) { continue }
     $parts = $line -split "\s{2,}", 2
-    if ($parts.Count -ne 2) { continue }
+    if ($parts.Count -ne 2 -or $parts[0] -notmatch "^[a-fA-F0-9]{64}$") { throw "Invalid checksum entry" }
 
     $expected = $parts[0].Trim().ToLowerInvariant()
     $relative = $parts[1].Trim()
+    if ([IO.Path]::IsPathRooted($relative) -or $relative -match "(^|[\\/])\.\.([\\/]|$)") { throw "Unsafe checksum path" }
     $file = Join-Path $Path $relative
 
     if (-not (Test-Path $file)) {

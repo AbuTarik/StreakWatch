@@ -1,0 +1,22 @@
+name = "streakwatch-remote-sentinel"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+# Every minute. Cloudflare Cron Triggers use UTC, but this schedule does not
+# depend on local time.
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+# Comma-separated Twitch logins.
+CHANNELS = "akkws,3luval,x_inine,3lewy_d,rvyfps,roy_mom,monaculus,mas__3,ghaith,pokemon,pokemongo,pokemonxp,mrk3bool1"
+NOTIFY_OFFLINE = "true"
+
+# Optional: put your numeric Discord user ID here to mention you on LIVE.
+DISCORD_USER_ID = ""
+
+# Add your KV namespace IDs after creating the namespace:
+[[kv_namespaces]]
+binding = "STATE"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+preview_id = "REPLACE_WITH_KV_PREVIEW_ID"

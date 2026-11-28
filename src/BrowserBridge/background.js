@@ -39,6 +39,13 @@ const REOPEN_TIMERS = new Map();
 const NETWORK_VERIFY = new Map();
 const NETWORK_VERIFY_MAX = 2;
 const DEDUPE_RUNNING = new Set();
+// v10.1.4: all reload/recovery paths share one per-tab lock/cooldown.
+// This prevents Error #2000, playback watchdog and network recovery from
+// reloading the same Twitch tab on top of each other.
+const RECOVERY_IN_FLIGHT = new Set();
+const RECOVERY_COOLDOWN_UNTIL = new Map();
+const GLOBAL_RECOVERY_COOLDOWN_MS = 180000;
+
 
 const QUALITY_STATE = new Map();    // tabId -> quality state for current page load
 const LOW_DATA_WATCH = new Map();   // channel -> { streamId, verifiedMs, lastSampleAt }
@@ -347,7 +354,8 @@ async function verifyAfterNetworkRecovery(channel, tabId, attempt = 0) {
       return;
     }
 
-    await browser.tabs.reload(tabId, { bypassCache: false });
+    const reloaded = await recoveryReload(channel, tabId, "network recovery");
+    if (!reloaded) { NETWORK_VERIFY.delete(channel); return; }
     const timer = setTimeout(
       () => verifyAfterNetworkRecovery(channel, tabId, attempt + 1),
       15000
@@ -418,7 +426,7 @@ async function handleNetworkRecoverySignal(message) {
 function channelFromUrl(url) {
   try {
     const u = new URL(url);
-    if (!u.hostname.endsWith("twitch.tv")) return null;
+    if (!(["twitch.tv", "www.twitch.tv", "m.twitch.tv"].includes(u.hostname)) || u.protocol !== "https:") return null;
 
     const parts = u.pathname.split("/").filter(Boolean);
     if (parts.length < 1) return null;
@@ -431,7 +439,7 @@ function channelFromUrl(url) {
       return null;
     }
 
-    return first;
+    return /^[a-z0-9_]{1,25}$/.test(first) ? first : null;
   } catch {
     return null;
   }
@@ -439,15 +447,6 @@ function channelFromUrl(url) {
 
 async function twitchTabs() {
   return browser.tabs.query({ url: ["*://*.twitch.tv/*"] });
-}
-
-function isStreakWatchOwnedUrl(url) {
-  try {
-    const u = new URL(url || "");
-    return u.searchParams.get("streakwatch_managed") === "1";
-  } catch {
-    return false;
-  }
 }
 
 async function findTwitchTabsByChannel(channel) {
@@ -459,7 +458,10 @@ async function findTwitchTabsByChannel(channel) {
 async function findOwnedTwitchTabsByChannel(channel) {
   const tabs = await findTwitchTabsByChannel(channel);
   const managedId = MANAGED.get(channel.toLowerCase());
-  return tabs.filter(t => t.id === managedId || isStreakWatchOwnedUrl(t.url || ""));
+  const owned = await Promise.all(tabs.map(async t => {
+    try { return t.id === managedId || await browser.sessions.getTabValue(t.id, "streakwatch-owner") === channel.toLowerCase() ? t : null; } catch { return null; }
+  }));
+  return owned.filter(Boolean);
 }
 
 async function dedupeChannelTabs(channel, preferredTabId = null) {
@@ -510,6 +512,28 @@ async function dedupeChannelTabs(channel, preferredTabId = null) {
   }
 }
 
+async function recoveryReload(channel, tabId, reason) {
+  const now = Date.now();
+  if (RECOVERY_IN_FLIGHT.has(tabId)) return false;
+  if (Number(RECOVERY_COOLDOWN_UNTIL.get(tabId) || 0) > now) return false;
+
+  RECOVERY_IN_FLIGHT.add(tabId);
+  RECOVERY_COOLDOWN_UNTIL.set(tabId, now + GLOBAL_RECOVERY_COOLDOWN_MS);
+  try {
+    setReport(channel, `Recovering: ${reason}`, tabId, 1);
+    await browser.tabs.reload(tabId, { bypassCache: false });
+    PLAYBACK_STATE.delete(tabId);
+    QUALITY_STATE.delete(tabId);
+    PLAYER_RECOVERY.delete(tabId);
+    return true;
+  } catch (e) {
+    log("Recovery reload failed:", channel, tabId, reason, e);
+    return false;
+  } finally {
+    RECOVERY_IN_FLIGHT.delete(tabId);
+  }
+}
+
 async function muteManagedTab(tabId, channel = null) {
   try {
     const shouldMute =
@@ -543,6 +567,7 @@ async function ensureChannel(channel) {
     String(previousReport.Status || "").startsWith("Tab closed") ||
     String(previousReport.Status || "").startsWith("Tab missing");
 
+  if (lastState?.ReopenClosedLiveTabs === false && recoveringMissingTab) return null;
   if (isSuppressedForCurrentStream(normalized)) {
     setReport(normalized, "Raid/redirect - not reopening", null, 0);
     return null;
@@ -591,6 +616,7 @@ async function ensureChannel(channel) {
       active: false
     });
 
+    await browser.sessions.setTabValue(tab.id, "streakwatch-owner", normalized);
     MANAGED.set(normalized, tab.id);
     setReport(normalized, "Starting", tab.id);
     await muteManagedTab(tab.id, normalized);
@@ -659,7 +685,7 @@ async function finishLowDataSession(channel, tabId) {
     if (ACTIVATION_QUEUE[i].channel === channel) ACTIVATION_QUEUE.splice(i, 1);
   }
 
-  MANAGED.delete(channel);
+  if (lastState?.CloseAfterLowDataTarget !== false) MANAGED.delete(channel);
   OPENING.delete(channel);
   PLAYBACK_STATE.delete(tabId);
   QUALITY_STATE.delete(tabId);
@@ -686,7 +712,7 @@ async function finishLowDataSession(channel, tabId) {
   reconcile();
 }
 
-async function recordLowDataProgress(channel, tabId) {
+async function recordLowDataProgress(channel, tabId, mediaDelta, status) {
   if (!lowDataEnabled() || lastState?.MonitorOnly === true || isLowDataDone(channel)) return;
 
   const now = Date.now();
@@ -699,7 +725,8 @@ async function recordLowDataProgress(channel, tabId) {
 
   // Count only bounded intervals between samples that were independently
   // verified as actually progressing. Sleep/offline gaps never count.
-  const delta = Math.max(0, Math.min(15000, now - Number(s.lastSampleAt || now)));
+  const elapsed = now - Number(s.lastSampleAt || now);
+  const delta = elapsed > 0 && elapsed <= 15000 && !status.paused && !status.ended && mediaDelta > 0 && mediaDelta * 1000 <= elapsed + 2000 ? Math.min(elapsed, mediaDelta * 1000) : 0;
   s.verifiedMs += delta;
   s.lastSampleAt = now;
   s.streamId = current || s.streamId;
@@ -714,7 +741,7 @@ async function doReconcile() {
   const state = lastState;
   if (!state || !state.AppRunning) return;
 
-  const liveList = (state.LiveChannels || []).map(c => String(c).toLowerCase());
+  const liveList = (state.LiveChannels || []).map(c => String(c).toLowerCase()).filter(c => /^[a-z0-9_]{1,25}$/.test(c));
   const recoveryDeadlines = state.RecoveryDeadlinesUtc || {};
   const now = Date.now();
   const recoveryLive = liveList.filter(channel => {
@@ -732,7 +759,7 @@ async function doReconcile() {
   } else if (state.LowDataMode === true) {
     // Recovery-deadline channels are already first. Skip broadcasts that
     // completed this low-data session and admit only N active streams.
-    const eligible = orderedWanted.filter(channel => !isLowDataDone(channel));
+    const eligible = orderedWanted.filter(channel => !isLowDataDone(channel) || (state.CloseAfterLowDataTarget === false && MANAGED.has(channel)));
 
     const currentlyManaged = eligible.filter(channel => MANAGED.has(channel));
     const waiting = eligible.filter(channel => !MANAGED.has(channel));
@@ -801,7 +828,7 @@ async function doReconcile() {
     }
   }
 
-  if (!state.ReopenClosedLiveTabs) return;
+
 
   // Create/adopt ONLY the channels selected by orderedWanted. This is
   // critical in Low Data Mode: opening recoveryLive/normalLive directly here
@@ -1027,7 +1054,15 @@ async function ensureLowestQuality(channel, tabId, force = false) {
 
     state.lastLabel = normalized || state.lastLabel;
 
-    if (applied.changed) {
+    const resolutionMatch = String(normalized || raw).match(/(\d{3,4})p/i);
+    const resolution = resolutionMatch ? Number(resolutionMatch[1]) : null;
+    if (lowDataEnabled() && resolution != null && resolution > 480) {
+      setBrowserEvent(
+        channel,
+        "LOW-DATA-QUALITY-UNAVAILABLE",
+        `Twitch exposed no <=480p option; lowest available is ${normalized || raw}`
+      );
+    } else if (applied.changed) {
       setBrowserEvent(
         channel,
         "QUALITY-SET",
@@ -1271,7 +1306,7 @@ async function ensurePlayback(channel, tabId) {
     );
 
     PLAYBACK_STATE.set(tabId, state);
-    await recordLowDataProgress(channel, tabId);
+    await recordLowDataProgress(channel, tabId, delta, status);
     return;
   }
 
@@ -1314,7 +1349,7 @@ async function ensurePlayback(channel, tabId) {
         telemetryFrom(status, true, state, null)
       );
       PLAYBACK_STATE.set(tabId, state);
-      await recordLowDataProgress(channel, tabId);
+      await recordLowDataProgress(channel, tabId, afterDelta, status);
       return;
     }
   }
@@ -1343,7 +1378,7 @@ async function ensurePlayback(channel, tabId) {
 
     setReport(channel, "Recovering: confirmed stuck player", tabId, state.reloadAttempts);
 
-    try { await browser.tabs.reload(tabId, { bypassCache: false }); } catch {}
+    await recoveryReload(channel, tabId, "confirmed stuck player");
 
     state.lastTime = null;
     state.lastFrames = null;
@@ -1374,7 +1409,7 @@ async function scanManagedPlayback() {
   for (const [channel, tabId] of MANAGED.entries()) {
     try {
       const tab = await browser.tabs.get(tabId);
-      if (channelFromUrl(tab.url || "") !== channel) continue;
+      if (channelFromUrl(tab.url || "") !== channel || isLowDataDone(channel)) continue;
 
       await ensurePlayback(channel, tabId);
     } catch {
@@ -1424,14 +1459,8 @@ async function recoverPlayerIfNeeded(channel, tabId) {
   setReport(channel, "Error #2000 - recovering", tabId, state.attempts);
   log(`Player Error #2000 detected: ${channel} tab=${tabId} attempt=${state.attempts}/${PLAYER_RECOVERY_MAX_ATTEMPTS}`);
 
-  try {
-    await browser.tabs.reload(tabId, { bypassCache: false });
-    PLAYBACK_STATE.delete(tabId);
-    QUALITY_STATE.delete(tabId);
-    queueActivation(channel, tabId);
-  } catch (e) {
-    log("Player recovery reload failed:", channel, tabId, e);
-  }
+  const reloaded = await recoveryReload(channel, tabId, "Error #2000");
+  if (reloaded) queueActivation(channel, tabId);
 }
 
 async function scanManagedPlayers() {
@@ -1501,19 +1530,32 @@ function scheduleReconnect() {
 }
 
 browser.tabs.onRemoved.addListener(tabId => {
-  PLAYER_RECOVERY.delete(tabId); PLAYBACK_STATE.delete(tabId); QUALITY_STATE.delete(tabId);
-  for(let i=ACTIVATION_QUEUE.length-1;i>=0;i--)if(ACTIVATION_QUEUE[i].tabId===tabId)ACTIVATION_QUEUE.splice(i,1);
-  for(const [channel,managedTabId] of MANAGED.entries()){
-    if(managedTabId!==tabId)continue;
+  const intentional = INTENTIONAL_CLOSE.delete(tabId);
+  PLAYER_RECOVERY.delete(tabId);
+  PLAYBACK_STATE.delete(tabId);
+  QUALITY_STATE.delete(tabId);
+  RECOVERY_IN_FLIGHT.delete(tabId);
+  RECOVERY_COOLDOWN_UNTIL.delete(tabId);
+  for (let i = ACTIVATION_QUEUE.length - 1; i >= 0; i--)
+    if (ACTIVATION_QUEUE[i].tabId === tabId) ACTIVATION_QUEUE.splice(i, 1);
+
+  for (const [channel, managedTabId] of MANAGED.entries()) {
+    if (managedTabId !== tabId) continue;
     MANAGED.delete(channel);
-    const intentional=INTENTIONAL_CLOSE.has(tabId); INTENTIONAL_CLOSE.delete(tabId);
-    if(intentional){
-      if(!isLowDataDone(channel)) setReport(channel,"Offline",null,0);
+
+
+    if (intentional) {
+      if (!isLowDataDone(channel)) setReport(channel, "Offline", null, 0);
       break;
     }
-    setReport(channel,"Tab closed - recovering",null,1);
-    setBrowserEvent(channel,"TAB-MISSING",`managed LIVE tab ${tabId} was closed; recovery queued`);
-    scheduleSingleReopen(channel,1800);
+
+    // User/manual close of a LIVE managed tab is NOT an opt-out.  As long as
+    // desktop state still wants this channel (including an admitted Low Data
+    // slot), retain ownership and recreate exactly one managed tab.
+    setReport(channel, "Tab closed - recovering", null, 1);
+    setBrowserEvent(channel, "TAB-MISSING", `managed LIVE tab ${tabId} was closed; recovery queued`);
+    if (lastState?.ReopenClosedLiveTabs !== false && !isLowDataDone(channel))
+      scheduleSingleReopen(channel, 1800);
     break;
   }
 });
@@ -1527,11 +1569,18 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
   // Manual Twitch quality changes do not trigger this, so the user's higher
   // quality choice remains untouched until the next reload.
   if(changeInfo.status === "loading"){
+    // Reload/navigation does not relinquish ownership. Reset only document-
+    // scoped telemetry and immediately reassert the tab-level mute policy.
     QUALITY_STATE.delete(tabId);
     PLAYBACK_STATE.delete(tabId);
+    PLAYER_RECOVERY.delete(tabId);
+    ACTIVATION_COOLDOWN_UNTIL.delete(managedChannel);
+    await muteManagedTab(tabId, managedChannel);
   }
 
   if(changeInfo.status === "complete" && bridgeNetworkHealthy() && !isLowDataDone(managedChannel)){
+    await muteManagedTab(tabId, managedChannel);
+    await ensureLowestQuality(managedChannel, tabId, true);
     queueActivation(managedChannel, tabId);
   }
 
@@ -1543,6 +1592,7 @@ browser.tabs.onUpdated.addListener(async (tabId, changeInfo) => {
       // a raid must not permanently remove the protected managed tab.
       cancelReopen(managedChannel);
       MANAGED.delete(managedChannel);
+      try { await browser.sessions.removeTabValue(tabId, "streakwatch-owner"); } catch {}
       setReport(managedChannel,"Tab missing - recovering",null,1);
       setBrowserEvent(
         managedChannel,
@@ -1568,10 +1618,14 @@ window.addEventListener("online", () => {
 // Reconciliation is also serialized, so overlapping callbacks cannot duplicate tabs.
 setInterval(requestState, 2000);
 setInterval(() => reconcile(), 2500);
-setInterval(() => scanManagedPlayers(), 10000);
+
 
 // Verify that managed Twitch videos are actually advancing.
 // If paused, request play(); if the video clock stalls, recover automatically.
-setInterval(() => scanManagedPlayback(), 10000);
+async function scanLoop() {
+  try { await scanManagedPlayers(); await scanManagedPlayback(); } catch (e) { log("Scan failed", e); }
+  finally { setTimeout(scanLoop, 10000); }
+}
+setTimeout(scanLoop, 10000);
 
 connectNative();

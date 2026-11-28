@@ -1,0 +1,28 @@
+# Build output
+**/bin/
+**/obj/
+**/publish/
+**/dist/
+**/.vs/
+
+# User data
+**/settings.json
+**/discord-secret.json
+**/bot-device-token.json
+**/*.log
+**/.env
+**/.env.*
+**/.dev.vars
+
+# Development tools
+**/node_modules/
+**/.wrangler/
+*.user
+*.suo
+
+# Release packages
+*.zip
+*.exe
+*.dll
+*.pdb
+*.xpi

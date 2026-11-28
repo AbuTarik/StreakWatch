@@ -1,0 +1,10 @@
+StreakWatch V10.2.0 public-release checklist
+
+1. Run INSTALL.bat and test Diagnostics.
+2. Test one real LIVE and one OFFLINE channel.
+3. Verify Safe Mode with diagnostics before public release.
+4. Run make-release.bat to publish and generate SHA-256.
+5. Do not ship webhook secrets/settings/state/logs.
+6. FirefoxExtension is still a Temporary Add-on until Mozilla signs it.
+7. Windows Authenticode trusted publisher requires a trusted certificate/provider; SHA-256 alone is integrity only.
+8. Use the update manifest only after a real GitHub/public release URL exists.

@@ -1,0 +1,1 @@
+Firefox: disable the previous bridge, open about:debugging#/runtime/this-firefox, select Load Temporary Add-on, choose %LOCALAPPDATA%\StreakWatch\FirefoxExtension\manifest.json. Reload after Firefox restart. Permanent installation requires Mozilla signing.
